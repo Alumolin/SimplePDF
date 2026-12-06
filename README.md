@@ -1,2 +1,28 @@
 # SimplePDF
-A small offline PDF reader for Android, with no ads or internet permission.
+
+**English** · [Русский](README.ru.md)
+
+SimplePDF (Простой PDF) is a small, offline PDF reader for **Android 6.0 and later**. It uses Android's built-in `PdfRenderer`, shows no ads, and requests neither internet access nor broad storage access. The app interface is in Russian.
+
+## Download and install
+
+1. Download [`SimplePDF.apk`](https://github.com/Alumolin/SimplePDF/releases/download/v1.0/SimplePDF.apk) from the release's **Assets**.
+2. Open the APK on your Android device and confirm the installation. If prompted, allow installs from the browser or file manager you used. You can turn that permission off afterward.
+3. Launch **Простой PDF** and tap **Открыть PDF** (Open PDF). You can also open a PDF through **Open with** in your file manager.
+
+## Reading
+
+- Use the arrows or swipe horizontally to turn pages. When zoomed in, swipe to pan.
+- Pinch or double-tap to zoom.
+- The interface follows your device's light or dark theme. PDF page colors stay unchanged.
+- Password-protected PDFs are not supported.
+
+## Build from source
+
+Open this repository in Android Studio with JDK 17 and Android SDK 35. Sync Gradle, then build an APK. For the command line, use Gradle 8.9:
+
+```sh
+gradle :app:assembleDebug
+```
+
+The result is `app/build/outputs/apk/debug/app-debug.apk`.
