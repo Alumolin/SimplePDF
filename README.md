@@ -6,9 +6,17 @@ SimplePDF (Простой PDF) is a small, offline PDF reader for **Android 6.0 
 
 ## Download and install
 
-1. Download [`SimplePDF.apk`](https://github.com/Alumolin/SimplePDF/releases/download/v1.0/SimplePDF.apk) from the release's **Assets**.
+1. Download [`SimplePDF-1.1.apk`](https://github.com/Alumolin/SimplePDF/raw/refs/heads/main/downloads/SimplePDF-1.1.apk) from this repository.
 2. Open the APK on your Android device and confirm the installation. If prompted, allow installs from the browser or file manager you used. You can turn that permission off afterward.
 3. Launch **Простой PDF** and tap **Открыть PDF** (Open PDF). You can also open a PDF through **Open with** in your file manager.
+
+If version 1.0 is installed, uninstall it before installing 1.1. This APK uses a new signing certificate.
+
+## Share a PDF snapshot
+
+Zoom in on a drawing, pan to the area you want, and tap **Поделиться снимком** (Share snapshot). Android opens the share sheet with a PNG of the visible PDF area.
+
+![Illustrated demo of sharing a PDF snapshot](docs/share-snapshot.gif)
 
 ## Reading
 

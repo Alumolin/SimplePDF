@@ -1,6 +1,7 @@
 package org.local.simplepdf;
 
 import android.app.Activity;
+import android.content.ClipData;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
@@ -22,11 +23,13 @@ import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -40,7 +43,8 @@ public final class ReaderActivity extends Activity {
     private int pages;
     private int generation;
     private boolean busy;
-    private Button open, previous, next;
+    private boolean sharing;
+    private Button open, share, previous, next;
     private TextView count, status;
     private PageView pageView;
 
@@ -57,7 +61,12 @@ public final class ReaderActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(surface);
         open = button("Открыть PDF", "Выбрать PDF", this::pick);
-        root.addView(open, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout actions = new LinearLayout(this);
+        share = button("Поделиться снимком", "Поделиться снимком видимой части PDF",
+                this::shareSnapshot);
+        actions.addView(open, new LinearLayout.LayoutParams(0, -2, 1));
+        actions.addView(share, new LinearLayout.LayoutParams(0, -2, 1));
+        root.addView(actions, new LinearLayout.LayoutParams(-1, -2));
 
         FrameLayout content = new FrameLayout(this);
         content.setBackgroundColor(dark ? 0xff171717 : 0xffe2e5e7);
@@ -191,6 +200,75 @@ public final class ReaderActivity extends Activity {
         }
     }
 
+    private void shareSnapshot() {
+        final Bitmap snapshot;
+        try {
+            snapshot = pageView.snapshot();
+            if (snapshot == null) return;
+        } catch (OutOfMemoryError error) {
+            Toast.makeText(this, "Недостаточно памяти для снимка.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        sharing = true;
+        updateControls();
+        worker.execute(() -> {
+            File directory = new File(getCacheDir(), SnapshotProvider.DIRECTORY);
+            File file = new File(directory, UUID.randomUUID() + ".png");
+            boolean saved = false;
+            try {
+                if (!directory.isDirectory() && !directory.mkdirs()) {
+                    throw new IOException("Cannot create snapshot directory");
+                }
+                deleteExpiredSnapshots(directory);
+                try (FileOutputStream output = new FileOutputStream(file)) {
+                    if (!snapshot.compress(Bitmap.CompressFormat.PNG, 100, output)) {
+                        throw new IOException("Cannot encode snapshot");
+                    }
+                }
+                saved = true;
+            } catch (IOException | RuntimeException error) {
+                file.delete();
+            } finally {
+                snapshot.recycle();
+            }
+            boolean ready = saved;
+            runOnUiThread(() -> {
+                if (isDestroyed() || isFinishing()) return;
+                sharing = false;
+                updateControls();
+                if (!ready) {
+                    Toast.makeText(this, "Не удалось создать снимок.", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                Uri uri = new Uri.Builder().scheme("content")
+                        .authority(getPackageName() + ".snapshots").appendPath(file.getName()).build();
+                Intent send = new Intent(Intent.ACTION_SEND)
+                        .setType("image/png")
+                        .putExtra(Intent.EXTRA_STREAM, uri)
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                send.setClipData(ClipData.newUri(getContentResolver(), "Снимок PDF", uri));
+                try {
+                    startActivity(Intent.createChooser(send, "Поделиться снимком PDF"));
+                } catch (android.content.ActivityNotFoundException error) {
+                    Toast.makeText(this, "Нет приложения для отправки PNG.",
+                            Toast.LENGTH_SHORT).show();
+                }
+            });
+        });
+    }
+
+    private void deleteExpiredSnapshots(File directory) {
+        File[] files = directory.listFiles();
+        if (files == null) return;
+        long cutoff = System.currentTimeMillis() - 24 * 60 * 60 * 1000;
+        for (File file : files) {
+            if (SnapshotProvider.isSnapshotName(file.getName()) && file.lastModified() < cutoff) {
+                file.delete();
+            }
+        }
+    }
+
     private void move(int direction) {
         int target = index + direction;
         if (busy || target < 0 || target >= pages) return;
@@ -257,6 +335,7 @@ public final class ReaderActivity extends Activity {
     }
 
     private void updateControls() {
+        share.setEnabled(!busy && !sharing && pages > 0);
         previous.setEnabled(!busy && index > 0 && pages > 0);
         next.setEnabled(!busy && index + 1 < pages);
         count.setText(pages > 0 ? (index + 1) + " / " + pages : "");
@@ -372,9 +451,30 @@ public final class ReaderActivity extends Activity {
         @Override protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
             if (image == null) return;
-            float scale = fit() * zoom;
-            bounds.set(left, top, left + image.getWidth() * scale, top + image.getHeight() * scale);
+            pageBounds(bounds);
             canvas.drawBitmap(image, null, bounds, paint);
+        }
+
+        private void pageBounds(RectF destination) {
+            float scale = fit() * zoom;
+            destination.set(left, top, left + image.getWidth() * scale,
+                    top + image.getHeight() * scale);
+        }
+
+        Bitmap snapshot() {
+            if (image == null || getWidth() == 0 || getHeight() == 0) return null;
+            RectF page = new RectF();
+            pageBounds(page);
+            RectF visible = new RectF(page);
+            if (!visible.intersect(0, 0, getWidth(), getHeight())) return null;
+
+            Bitmap result = Bitmap.createBitmap((int) Math.ceil(visible.width()),
+                    (int) Math.ceil(visible.height()), Bitmap.Config.ARGB_8888);
+            result.eraseColor(Color.WHITE);
+            Canvas canvas = new Canvas(result);
+            canvas.translate(-visible.left, -visible.top);
+            canvas.drawBitmap(image, null, page, paint);
+            return result;
         }
 
         @Override public boolean onTouchEvent(MotionEvent event) {
