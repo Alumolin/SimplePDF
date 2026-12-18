@@ -7,6 +7,7 @@ import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.pdf.PdfRenderer;
@@ -35,6 +36,9 @@ import java.util.concurrent.Executors;
 
 public final class ReaderActivity extends Activity {
     private static final int PICK_PDF = 1;
+    private static final float MAX_ZOOM = 20;
+    private static final int DETAIL_DELAY_MS = 70;
+    private static final double MAX_RENDER_PIXELS = 4_000_000.0;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     // Only the worker accesses the renderer.
     private PdfRenderer renderer;
@@ -145,7 +149,7 @@ public final class ReaderActivity extends Activity {
         pages = 0;
         busy = true;
         int ticket = ++generation;
-        pageView.display(null);
+        pageView.display(null, 0, 0);
         showStatus("Открываю PDF…");
         updateControls();
         worker.execute(() -> {
@@ -201,22 +205,18 @@ public final class ReaderActivity extends Activity {
     }
 
     private void shareSnapshot() {
-        final Bitmap snapshot;
-        try {
-            snapshot = pageView.snapshot();
-            if (snapshot == null) return;
-        } catch (OutOfMemoryError error) {
-            Toast.makeText(this, "Недостаточно памяти для снимка.", Toast.LENGTH_SHORT).show();
-            return;
-        }
-
+        Viewport viewport = pageView.viewport();
+        if (viewport == null) return;
+        int target = index;
         sharing = true;
         updateControls();
         worker.execute(() -> {
+            Bitmap snapshot = renderViewport(target, viewport);
             File directory = new File(getCacheDir(), SnapshotProvider.DIRECTORY);
             File file = new File(directory, UUID.randomUUID() + ".png");
             boolean saved = false;
             try {
+                if (snapshot == null) throw new IOException("Cannot render snapshot");
                 if (!directory.isDirectory() && !directory.mkdirs()) {
                     throw new IOException("Cannot create snapshot directory");
                 }
@@ -230,7 +230,7 @@ public final class ReaderActivity extends Activity {
             } catch (IOException | RuntimeException error) {
                 file.delete();
             } finally {
-                snapshot.recycle();
+                if (snapshot != null) snapshot.recycle();
             }
             boolean ready = saved;
             runOnUiThread(() -> {
@@ -281,9 +281,12 @@ public final class ReaderActivity extends Activity {
 
     private void drawPage(int target, int size, int ticket) {
         Bitmap image = null;
+        int pageWidth, pageHeight;
         try (PdfRenderer.Page page = renderer.openPage(target)) {
-            double ratio = Math.min(3200.0 / Math.max(page.getWidth(), page.getHeight()),
-                    Math.sqrt(4_000_000.0 / ((double) page.getWidth() * page.getHeight())));
+            pageWidth = page.getWidth();
+            pageHeight = page.getHeight();
+            double ratio = Math.min(3200.0 / Math.max(pageWidth, pageHeight),
+                    Math.sqrt(MAX_RENDER_PIXELS / ((double) pageWidth * pageHeight)));
             int width = Math.max(1, (int) (page.getWidth() * ratio));
             int height = Math.max(1, (int) (page.getHeight() * ratio));
             image = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
@@ -304,9 +307,34 @@ public final class ReaderActivity extends Activity {
             pages = size;
             busy = false;
             status.setVisibility(View.GONE);
-            pageView.display(rendered);
+            pageView.display(rendered, pageWidth, pageHeight);
             updateControls();
         });
+    }
+
+    private Bitmap renderViewport(int target, Viewport viewport) {
+        Bitmap bitmap = null;
+        try (PdfRenderer.Page page = renderer.openPage(target)) {
+            double width = viewport.area.width();
+            double height = viewport.area.height();
+            float density = (float) Math.min(1, Math.min(3200.0 / Math.max(width, height),
+                    Math.sqrt(MAX_RENDER_PIXELS / (width * height))));
+            bitmap = Bitmap.createBitmap(Math.max(1, (int) (width * density)),
+                    Math.max(1, (int) (height * density)), Bitmap.Config.ARGB_8888);
+            bitmap.eraseColor(Color.WHITE);
+
+            float scaleX = bitmap.getWidth() / viewport.area.width();
+            float scaleY = bitmap.getHeight() / viewport.area.height();
+            Matrix transform = new Matrix();
+            transform.setScale(viewport.scale * scaleX, viewport.scale * scaleY);
+            transform.postTranslate((viewport.left - viewport.area.left) * scaleX,
+                    (viewport.top - viewport.area.top) * scaleY);
+            page.render(bitmap, null, transform, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
+            return bitmap;
+        } catch (RuntimeException | OutOfMemoryError error) {
+            if (bitmap != null) bitmap.recycle();
+            return null;
+        }
     }
 
     private void fail(int ticket, String message) {
@@ -316,7 +344,7 @@ public final class ReaderActivity extends Activity {
             document = null;
             pages = 0;
             busy = false;
-            pageView.display(null);
+            pageView.display(null, 0, 0);
             showStatus(message);
             updateControls();
         });
@@ -353,18 +381,36 @@ public final class ReaderActivity extends Activity {
 
     @Override protected void onDestroy() {
         generation++;
-        if (pageView != null) pageView.display(null);
+        if (pageView != null) pageView.display(null, 0, 0);
         worker.execute(this::closeDocument);
         worker.shutdown();
         super.onDestroy();
     }
 
+    private static final class Viewport {
+        final RectF area;
+        final float scale, left, top;
+
+        Viewport(RectF area, float scale, float left, float top) {
+            this.area = area;
+            this.scale = scale;
+            this.left = left;
+            this.top = top;
+        }
+    }
+
     private final class PageView extends View {
         private final RectF bounds = new RectF();
+        private final RectF detailBounds = new RectF();
+        private final Runnable requestDetail = this::renderDetail;
         private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
         private final ScaleGestureDetector scaleGesture;
         private final GestureDetector gestures;
-        private Bitmap image;
+        private Bitmap image, detail;
+        private Viewport detailViewport;
+        private int pageWidth, pageHeight;
+        private int viewportRevision;
+        private boolean renderingDetail;
         private float zoom = 1, left, top;
         private boolean multiTouch;
 
@@ -388,7 +434,7 @@ public final class ReaderActivity extends Activity {
                         left -= dx;
                         top -= dy;
                         constrain();
-                        invalidate();
+                        viewportChanged();
                     }
                     return true;
                 }
@@ -410,33 +456,37 @@ public final class ReaderActivity extends Activity {
             });
         }
 
-        void display(Bitmap bitmap) {
+        void display(Bitmap bitmap, int width, int height) {
             image = bitmap;
+            pageWidth = width;
+            pageHeight = height;
+            detail = null;
+            detailViewport = null;
             zoom = 1;
             constrain();
-            invalidate();
+            viewportChanged();
         }
 
-        private float fit() {
-            return Math.min((float) getWidth() / image.getWidth(),
-                    (float) getHeight() / image.getHeight());
+        private float scale() {
+            return zoom * Math.min((float) getWidth() / pageWidth,
+                    (float) getHeight() / pageHeight);
         }
 
         private void zoomTo(float requested, float x, float y) {
-            float newZoom = Math.max(1, Math.min(5, requested));
+            float newZoom = Math.max(1, Math.min(MAX_ZOOM, requested));
             float factor = newZoom / zoom;
             left = x - (x - left) * factor;
             top = y - (y - top) * factor;
             zoom = newZoom;
             constrain();
-            invalidate();
+            viewportChanged();
         }
 
         private void constrain() {
             if (image == null) return;
-            float scale = fit() * zoom;
-            left = constrainAxis(left, getWidth(), image.getWidth() * scale);
-            top = constrainAxis(top, getHeight(), image.getHeight() * scale);
+            float scale = scale();
+            left = constrainAxis(left, getWidth(), pageWidth * scale);
+            top = constrainAxis(top, getHeight(), pageHeight * scale);
         }
 
         private float constrainAxis(float origin, float viewSize, float imageSize) {
@@ -446,6 +496,48 @@ public final class ReaderActivity extends Activity {
 
         @Override protected void onSizeChanged(int w, int h, int oldW, int oldH) {
             constrain();
+            viewportChanged();
+        }
+
+        private void viewportChanged() {
+            viewportRevision++;
+            if (zoom <= 1) {
+                detail = null;
+                detailViewport = null;
+            }
+            invalidate();
+            scheduleDetail();
+        }
+
+        private void scheduleDetail() {
+            removeCallbacks(requestDetail);
+            if (!busy && !renderingDetail && image != null && zoom > 1) {
+                postDelayed(requestDetail, DETAIL_DELAY_MS);
+            }
+        }
+
+        private void renderDetail() {
+            if (busy || renderingDetail || zoom <= 1 || worker.isShutdown()) return;
+            Viewport viewport = viewport();
+            if (viewport == null) return;
+            int revision = viewportRevision;
+            int ticket = generation;
+            int target = index;
+            renderingDetail = true;
+            worker.execute(() -> {
+                Bitmap rendered = renderViewport(target, viewport);
+                runOnUiThread(() -> {
+                    renderingDetail = false;
+                    if (generation == ticket && viewportRevision == revision && rendered != null) {
+                        detail = rendered;
+                        detailViewport = viewport;
+                        invalidate();
+                    } else if (rendered != null) {
+                        rendered.recycle();
+                    }
+                    if (viewportRevision != revision) scheduleDetail();
+                });
+            });
         }
 
         @Override protected void onDraw(Canvas canvas) {
@@ -453,28 +545,29 @@ public final class ReaderActivity extends Activity {
             if (image == null) return;
             pageBounds(bounds);
             canvas.drawBitmap(image, null, bounds, paint);
+            if (detail == null) return;
+
+            // Keep the previous detail aligned with the page while the viewport moves.
+            float factor = scale() / detailViewport.scale;
+            RectF area = detailViewport.area;
+            float detailLeft = left + (area.left - detailViewport.left) * factor;
+            float detailTop = top + (area.top - detailViewport.top) * factor;
+            detailBounds.set(detailLeft, detailTop, detailLeft + area.width() * factor,
+                    detailTop + area.height() * factor);
+            canvas.drawBitmap(detail, null, detailBounds, paint);
         }
 
         private void pageBounds(RectF destination) {
-            float scale = fit() * zoom;
-            destination.set(left, top, left + image.getWidth() * scale,
-                    top + image.getHeight() * scale);
+            float scale = scale();
+            destination.set(left, top, left + pageWidth * scale, top + pageHeight * scale);
         }
 
-        Bitmap snapshot() {
+        Viewport viewport() {
             if (image == null || getWidth() == 0 || getHeight() == 0) return null;
-            RectF page = new RectF();
-            pageBounds(page);
-            RectF visible = new RectF(page);
+            RectF visible = new RectF();
+            pageBounds(visible);
             if (!visible.intersect(0, 0, getWidth(), getHeight())) return null;
-
-            Bitmap result = Bitmap.createBitmap((int) Math.ceil(visible.width()),
-                    (int) Math.ceil(visible.height()), Bitmap.Config.ARGB_8888);
-            result.eraseColor(Color.WHITE);
-            Canvas canvas = new Canvas(result);
-            canvas.translate(-visible.left, -visible.top);
-            canvas.drawBitmap(image, null, page, paint);
-            return result;
+            return new Viewport(visible, scale(), left, top);
         }
 
         @Override public boolean onTouchEvent(MotionEvent event) {
